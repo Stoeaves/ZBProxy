@@ -45,11 +45,11 @@ func NewMinecraftPlayerNameRule(newConfig *config.Rule, listMap map[string]set.S
 	}, nil
 }
 
-func (r RuleMinecraftPlayerName) Config() *config.Rule {
+func (r *RuleMinecraftPlayerName) Config() *config.Rule {
 	return r.config
 }
 
-func (r RuleMinecraftPlayerName) Match(metadata *adapter.Metadata) (match bool) {
+func (r *RuleMinecraftPlayerName) Match(metadata *adapter.Metadata) (match bool) {
 	if metadata.Minecraft != nil {
 		for _, nameSet := range r.sets {
 			match = nameSet.Has(metadata.Minecraft.PlayerName)

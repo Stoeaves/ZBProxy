@@ -61,6 +61,22 @@ Since ZBProxy 3.0, users are allowed to set the listening port and forwarding de
 At the first startup, **a JSON configuration file** is **automatically generated**, which contains a preset Hypixel forwarding configuration, so users can still build forwarding services in only one step like old versions, but reasonable use of the configuration file can help users explore more possibilities of ZBProxy. Including but not limited to quickly setting up an ordinary and efficient reverse proxy.  
 If you are just new in here, you can view the **[ZBProxy Document](https://launium.com/doc/ZBProxy)** to learn about how to unlock the power of ZBProxy through configuration.
 
+### Subscription API token
+
+When `Minecraft.NameAccess.Mode` is `search`, ZBProxy verifies every login against the subscription API, which requires a bearer token. The token is **never compiled into the binary or shipped in releases** — inject it at deploy time. The `UUID_SYSTEM_TOKEN` environment variable takes precedence over `NameAccess.APIToken` in the JSON config:
+
+```bash
+UUID_SYSTEM_TOKEN="your-token" ./zbproxy
+```
+
+| Platform | How to inject |
+|---|---|
+| systemd | `EnvironmentFile=/etc/zbproxy/zbproxy.env` (file mode `600`) |
+| Docker | `docker run -e UUID_SYSTEM_TOKEN=...` or `--env-file` |
+| Windows | a system/user environment variable, or `NameAccess.APIToken` |
+
+If you use the config file, keep it readable only by the service account and never commit it. Rotate the token on the API side if it has ever been committed or shipped. When neither source is configured, logins are rejected and the log reports a missing token.
+
 ## Are there any other ways to improve my games?
 Generally speaking, Linux-based operating environments have more room for optimization.  
 ZBProxy supports **Zero Copy** technology on Linux, which can *reduce memory usage **by one time**, save **a lot of** CPU processing, and reduce **network latency***. When users set `Flow` to `auto` or `linux-zerocopy` on their `Service` configuration, this technology will be automatically adopted in due course.  

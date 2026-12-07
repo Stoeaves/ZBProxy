@@ -75,19 +75,20 @@ func generatePlayerNumberLimitExceededMessage(s *config.Outbound, name string) m
 	}
 }
 
-func generatePlayerNameUpdated(s *config.Outbound, name string) mcprotocol.Message {
+func generateBindingConflictMessage(s *config.Outbound, name string) mcprotocol.Message {
 	return mcprotocol.Message{
 		Color: mcprotocol.White,
 		Extra: []mcprotocol.Message{
 			{Bold: true, Color: mcprotocol.Red, Text: "温馨"},
 			{Bold: true, Text: "提示"},
 			{Text: " - "},
-			{Bold: true, Color: mcprotocol.Gold, Text: "Stiper"},
-			{Text: "\n"},
+			{Bold: true, Color: mcprotocol.Gold, Text: "连接失败\n"},
 
-			{Text: "已检测到您的游戏ID已修改\n"},
-			{Color: mcprotocol.LightPurple, Text: "已自动为您修改绑定套餐的游戏ID\n"},
-			{Text: "请重新进入服务器\n\n"},
+			{Text: "您的连接已被拒绝\n"},
+			{Text: "原因: "},
+			{Color: mcprotocol.LightPurple, Text: "当前游戏账号存在绑定冲突\n"},
+			{Text: "同一个游戏账号关联了多个网站账号\n"},
+			{Color: mcprotocol.Gold, Text: "请前往官网同步账号，或联系管理员处理\n\n"},
 
 			{
 				Color: mcprotocol.Gray,

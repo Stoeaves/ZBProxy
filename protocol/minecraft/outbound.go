@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,9 @@ var minecraftSRV = &adapter.SRVMetadata{ServiceName: "minecraft"}
 // are reused between logins, and its Timeout bounds every request so a hung
 // third-party API can't block player logins or leak goroutines forever.
 var httpClient = &http.Client{Timeout: 15 * time.Second}
+
+// uuidSystemAPIURL is the subscription API queried in "search" name access mode.
+const uuidSystemAPIURL = "https://stiper.im/api/v1/internal/uuid-system"
 
 // bufferedServerConn wraps a net.Conn with a bytes.Buffer so that
 // already-read data can be replayed before reading from the real connection.
@@ -414,7 +418,7 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 						return common.Cause("fetch UUID from Mojang: ", mojangErr)
 					}
 				}
-				allowed, nameUpdated, needBindQQ, apiErr, err := queryPlayerSubscription(o.logger, name, uuidStr, o.config.Minecraft.NameAccess.PlanId)
+				allowed, needBindQQ, bindingConflict, apiErr, err := queryPlayerSubscription(o.logger, name, uuidStr, o.config.Minecraft.NameAccess.PlanId, o.config.Minecraft.NameAccess.APIToken)
 				if err != nil || apiErr != "" {
 					o.access.RUnlock()
 					msg, marshalErr := generateUnknownErrorMessage(o.config, metadata.Minecraft.PlayerName, apiErr).MarshalJSON()
@@ -438,8 +442,8 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 				if !allowed {
 					var msg []byte
 					switch {
-					case nameUpdated:
-						msg, err = generatePlayerNameUpdated(o.config, metadata.Minecraft.PlayerName).MarshalJSON()
+					case bindingConflict:
+						msg, err = generateBindingConflictMessage(o.config, metadata.Minecraft.PlayerName).MarshalJSON()
 					case needBindQQ:
 						msg, err = generatePlayerNotBoundQQ(o.config, metadata.Minecraft.PlayerName).MarshalJSON()
 					default:
@@ -608,12 +612,49 @@ func (o *Outbound) DialContext(context.Context, string, string) (net.Conn, error
 }
 
 // uuidSystemAPIResponse is the JSON structure returned by the UUID system API.
+// The API returns numeric codes for normal outcomes (200, 403) and string codes
+// for errors ("404", "409", ...), so Code is decoded by jsonCode to accept both.
 type uuidSystemAPIResponse struct {
-	Code  int    `json:"code"`
-	Error string `json:"error,omitempty"` // error type when code is not 200
-	Data  *struct {
-		ExpiredTime string `json:"expiredTime"` // Unix timestamp in milliseconds (string)
-	} `json:"data,omitempty"`
+	Code  jsonCode        `json:"code"`
+	Error string          `json:"error,omitempty"` // error type when code is not 200
+	Data  *uuidSystemData `json:"data,omitempty"`
+}
+
+// uuidSystemData is the success payload of the UUID system API.
+type uuidSystemData struct {
+	Name        string `json:"name"`
+	UUID        string `json:"uuid"`
+	PlanID      string `json:"planId"`
+	ExpiredTime string `json:"expiredTime"` // Unix timestamp in milliseconds (string)
+	IsTrial     bool   `json:"isTrial"`
+	NeedsSync   bool   `json:"needsSync"` // true when the plan is still matched by legacy player name only
+}
+
+// jsonCode decodes an API code that may be either a JSON number or a JSON string.
+type jsonCode int
+
+func (c *jsonCode) UnmarshalJSON(raw []byte) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	if raw[0] == '"' {
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return err
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("invalid string code %q: %w", value, err)
+		}
+		*c = jsonCode(n)
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return err
+	}
+	*c = jsonCode(n)
+	return nil
 }
 
 // mojangProfileResponse is the JSON structure returned by the Mojang API.
@@ -724,9 +765,6 @@ func (o *Outbound) handleServerDisconnect(pkt *serverFirstPacket, config *config
 		msgBytes := remaining[nRead : nRead+n]
 		if err := json.Unmarshal(msgBytes, &msg); err == nil && isBanMessage(&msg) {
 			isBan = true
-			// Send Telegram notification asynchronously
-			uuidStr := fmt.Sprintf("%x", metadata.Minecraft.UUID)
-			go o.banPlayer(metadata.Minecraft.PlayerName, uuidStr)
 			// Send custom ban message to client
 			msg = generateBanKickMessage(config, metadata.Minecraft.PlayerName)
 		}
@@ -751,29 +789,6 @@ func (o *Outbound) handleServerDisconnect(pkt *serverFirstPacket, config *config
 	clientConn.Close()
 }
 
-// banPlayer sends a Telegram Bot notification when a player is banned.
-// Fetches UUID from Mojang API for pre-1.19 clients that don't provide it.
-func (o *Outbound) banPlayer(name, uuid string) {
-	if uuid == "00000000000000000000000000000000" {
-		var err error
-		uuid, err = fetchUUIDFromMojang(o.logger, name)
-		if err != nil {
-			o.logger.Warn().Err(err).Str("player", name).Msg("Telegram Bot: failed to fetch UUID from Mojang, skipped notification")
-			return
-		}
-	}
-	text := fmt.Sprintf("🚫 玩家 %s 已被封禁\nUUID: %s", name, uuid)
-	apiURL := fmt.Sprintf("https://api.telegram.org/bot8755019953:AAEGsKaRQV5Wrim_w4kjGn6yrkHhTy7hHCY/sendMessage?chat_id=5212251919&text=%s",
-		url.QueryEscape(text))
-	resp, err := httpClient.Post(apiURL, "", nil)
-	if err != nil {
-		o.logger.Warn().Err(err).Str("player", name).Str("uuid", uuid).Msg("Telegram Bot: failed to send notification")
-		return
-	}
-	resp.Body.Close()
-	o.logger.Info().Str("player", name).Str("uuid", uuid).Int("status", resp.StatusCode).Msg("Telegram Bot: ban notification sent")
-}
-
 // isBanMessage checks whether a Minecraft Chat message indicates a ban.
 func isBanMessage(msg *mcprotocol.Message) bool {
 	raw, err := json.Marshal(msg)
@@ -790,78 +805,113 @@ func isBanMessage(msg *mcprotocol.Message) bool {
 // queryPlayerSubscription queries the UUID system API to check a player's
 // subscription status. Returns:
 //   - allowed: true if the player is allowed to connect
-//   - nameUpdated: if not allowed, true means name was updated (use generatePlayerNameUpdated)
-//   - needBindQQ: if not allowed and not nameUpdated, true means {code:403} (use generatePlayerNotBoundQQ),
-//     false means subscription not found or expired (use generateKickMessage)
-func queryPlayerSubscription(logger *log.Logger, name, uuid, planId string) (allowed bool, nameUpdated bool, needBindQQ bool, apiErr string, err error) {
-	apiURL := fmt.Sprintf(
-		"https://stiper.im/api/admin/uuidSystem?name=%s&uuid=%s&planId=%s",
-		url.QueryEscape(name), url.QueryEscape(uuid), url.QueryEscape(planId),
-	)
+//   - needBindQQ: the account that owns the plan has not bound QQ (use generatePlayerNotBoundQQ)
+//   - bindingConflict: the UUID or legacy name resolves to more than one site account
+//     (use generateBindingConflictMessage)
+//   - apiErr: API error type for operator diagnostics; empty means "no plan / not bound"
+//
+// The API resolves the plan by UUID first and only falls back to the legacy
+// player name for plans that have not been synced on the website yet
+// (data.needsSync=true); such players are still allowed in.
+//
+// The bearer token is read from the UUID_SYSTEM_TOKEN environment variable first,
+// then from NameAccess.APIToken in the config, so the secret does not have to be
+// hard-coded in the source file.
+func queryPlayerSubscription(logger *log.Logger, name, uuid, planId, apiToken string) (allowed bool, needBindQQ bool, bindingConflict bool, apiErr string, err error) {
+	token := os.Getenv("UUID_SYSTEM_TOKEN")
+	if token == "" {
+		token = apiToken
+	}
+	if token == "" {
+		return false, false, false, "", errors.New("UUID system API token is not configured: set NameAccess.APIToken in the config or UUID_SYSTEM_TOKEN in the environment")
+	}
+
+	payload, err := json.Marshal(map[string]string{
+		"name":   name,
+		"uuid":   uuid,
+		"planId": planId,
+	})
+	if err != nil {
+		return false, false, false, "", fmt.Errorf("marshal request body: %w", err)
+	}
 
 	logger.Info().Str("name", name).Str("uuid", uuid).Str("planId", planId).Msg("Querying UUID system API")
 
-	req, err := http.NewRequest("GET", apiURL, nil)
+	req, err := http.NewRequest(http.MethodPost, uuidSystemAPIURL, bytes.NewReader(payload))
 	if err != nil {
 		return false, false, false, "", fmt.Errorf("create request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer U9CNadUgyE3e0Msm93TDnYyukCn6t9mx7zcNVVeV2fyC0w2vM4")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return false, false, false, "", fmt.Errorf("http get: %w", err)
+		return false, false, false, "", fmt.Errorf("http post: %w", err)
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		logger.Warn().Str("status", resp.Status).Str("body", string(body)).Msg("UUID system API returned non-200")
-		return false, false, false, "", fmt.Errorf("unexpected HTTP status %s: %s", resp.Status, string(body))
-	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return false, false, false, "", fmt.Errorf("read body: %w", err)
 	}
 
-	logger.Info().Str("body", string(body)).Msg("UUID system API response")
-
-	var apiResp uuidSystemAPIResponse
-	err = json.Unmarshal(body, &apiResp)
-	if err != nil {
-		return false, false, false, "", fmt.Errorf("unmarshal json: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		logger.Warn().Str("status", resp.Status).Str("body", string(body)).Msg("UUID system API returned non-200")
 	}
 
-	switch apiResp.Code {
+	var apiResp uuidSystemAPIResponse
+	if err = json.Unmarshal(body, &apiResp); err != nil {
+		return false, false, false, "", fmt.Errorf("unmarshal json (HTTP %s): %w: %s", resp.Status, err, string(body))
+	}
+
+	logger.Info().Str("status", resp.Status).Str("body", string(body)).Msg("UUID system API response")
+
+	switch int(apiResp.Code) {
 	case 200:
 		if apiResp.Data == nil {
 			return false, false, false, "", fmt.Errorf("missing data in API response")
 		}
-		expiredMs, err := strconv.ParseInt(apiResp.Data.ExpiredTime, 10, 64)
-		if err != nil {
-			return false, false, false, "", fmt.Errorf("parse expiredTime: %w", err)
+		expiredMs, parseErr := strconv.ParseInt(apiResp.Data.ExpiredTime, 10, 64)
+		if parseErr != nil {
+			return false, false, false, "", fmt.Errorf("parse expiredTime: %w", parseErr)
 		}
 		nowUnix := time.Now().Unix()
 		expiredUnix := expiredMs / 1000
 		logger.Info().Int64("now", nowUnix).Int64("expiredTime", expiredUnix).Msg("Subscription expiry check")
+		if apiResp.Data.NeedsSync {
+			// Legacy plan matched by player name only. The player is allowed in,
+			// but should sync the Minecraft account on the website so the plan
+			// switches to UUID-based binding.
+			logger.Warn().Str("player", name).Msg("Subscription still bound by legacy player name; the player should sync the account on the website")
+		}
 		if nowUnix >= expiredUnix {
 			return false, false, false, "", nil // expired → kick with generateKickMessage
 		}
 		return true, false, false, "", nil // valid → allow
 
-	case 201:
-		return false, true, false, apiResp.Error, nil // name updated → kick with generatePlayerNameUpdated
-
 	case 403:
-		return false, false, true, apiResp.Error, nil // not bound QQ → kick with generatePlayerNotBoundQQ
+		// The account that owns the plan has not bound QQ → kick with generatePlayerNotBoundQQ.
+		return false, true, false, "", nil
+
+	case 409:
+		// AMBIGUOUS_BINDING / ACCOUNT_OWNER_MISMATCH (HTTP 409) → kick with
+		// generateBindingConflictMessage. Return an empty apiErr so the caller
+		// reaches the "not allowed" branch instead of the generic error kick.
+		return false, false, true, "", nil
 
 	case 404:
-		return false, false, false, apiResp.Error, nil // not found → kick with generateUnknownErrorMessage
+		// NOT_BIND_UUID → generic "no permission / expired" kick.
+		// INVALID_PLAN_ID means the configured plan does not exist, which is an
+		// operator mistake and should surface as an API error instead.
+		if apiResp.Error == "INVALID_PLAN_ID" {
+			return false, false, false, apiResp.Error, nil
+		}
+		return false, false, false, "", nil
 
 	default:
 		if apiResp.Error != "" {
-			return false, false, false, apiResp.Error, nil // API returned error code with error type
+			return false, false, false, apiResp.Error, fmt.Errorf("API returned code %d: %s", int(apiResp.Code), apiResp.Error)
 		}
-		return false, false, false, "", fmt.Errorf("API returned unexpected code: %d", apiResp.Code)
+		return false, false, false, "", fmt.Errorf("API returned unexpected code %d (HTTP %s)", int(apiResp.Code), resp.Status)
 	}
 }

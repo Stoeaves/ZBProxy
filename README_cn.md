@@ -52,6 +52,22 @@ stream {
 完整的文档已迁移至
 https://launium.com/doc/ZBProxy
 
+### 订阅接口令牌配置
+
+当 `Minecraft.NameAccess.Mode` 为 `search` 时，ZBProxy 会在每次登录时调用订阅接口校验玩家身份，该接口需要 Bearer 令牌。令牌**不会编进二进制，也不会出现在发布包中**，请在部署时注入；环境变量 `UUID_SYSTEM_TOKEN` 优先于配置文件里的 `NameAccess.APIToken`：
+
+```bash
+UUID_SYSTEM_TOKEN="你的令牌" ./zbproxy
+```
+
+| 部署方式 | 注入方法 |
+|---|---|
+| systemd | `EnvironmentFile=/etc/zbproxy/zbproxy.env`（文件权限 `600`） |
+| Docker | `docker run -e UUID_SYSTEM_TOKEN=...` 或 `--env-file` |
+| Windows | 设置系统/用户环境变量，或使用 `NameAccess.APIToken` |
+
+使用配置文件时，请确保该文件只有服务账户可读，并且不要提交到仓库。如果令牌曾经提交进 git 或出现在发布包中，请到服务端轮换。两种方式都没配置时，玩家登录会被拒绝，日志会提示缺少令牌。
+
 ## 鸣谢
 [![JetBrains logo.](https://resources.jetbrains.com/storage/products/company/brand/logos/jetbrains.svg)](https://jb.gg/OpenSource)  
 使用 JetBrains IDE 开发。

@@ -22,6 +22,7 @@ type access struct {
 	LowerCase   bool     `json:",omitempty"`
 	SearchParam string   `json:",omitempty"` // for search mode, e.g. "planId"
 	PlanId      string   `json:",omitempty"` // planId value passed to API
+	APIToken    string   `json:",omitempty"` // bearer token for the external API in search mode; env UUID_SYSTEM_TOKEN takes precedence
 }
 
 type MinecraftService struct {

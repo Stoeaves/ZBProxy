@@ -68,6 +68,41 @@ UUID_SYSTEM_TOKEN="你的令牌" ./zbproxy
 
 使用配置文件时，请确保该文件只有服务账户可读，并且不要提交到仓库。如果令牌曾经提交进 git 或出现在发布包中，请到服务端轮换。两种方式都没配置时，玩家登录会被拒绝，日志会提示缺少令牌。
 
+### 套餐流量与带宽限制
+
+订阅接口（`POST /api/v1/internal/uuid-system`）会在 `data.limits` 里返回当前生效套餐的限制，套餐不再由代理配置固定，而是由 API 按 UUID 解析（`NameAccess.PlanId` 已废弃，不再发送）：
+
+```json
+{
+  "bandwidthMbps": 10,
+  "trafficLimitBytes": 8053063680,
+  "trafficUsedBytes": 1073741824,
+  "cycleResetAt": 1767225600000
+}
+```
+
+- 字段为 `0` 表示该项不限；流量周期为 30 天，由 API 计算并返回本期已用量与重置时间。
+- 流量按**上行 + 下行合计**计数，并按 UUID 在同一 ZBProxy 进程内的所有连接间共享。
+- 带宽限制通过按账号共享的令牌桶实现，`bandwidthMbps` 对上、下行合计生效。
+- 套餐内流量用尽时，当前连接不会立刻断开，而是被限速到 `TrafficControl.OverQuotaBytesPerSec`（默认 `8192`，即 64 kbps）；玩家再次进入会在登录阶段被拒绝并提示流量已用尽。
+- 使用量每 `TrafficControl.ReportIntervalSeconds`（默认 `60` 秒）以及断开连接时上报到 `POST /api/v1/internal/plan-usage`，请求体为 `{"uuid":"...","planId":"...","deltaBytes":123}`；上报失败会留到下一次重试。
+
+```json
+"Minecraft": {
+  "NameAccess": {
+    "Mode": "search",
+    "SearchParam": "planId"
+  },
+  "TrafficControl": {
+    "OverQuotaBytesPerSec": 8192,
+    "ReportIntervalSeconds": 60,
+    "QuotaExceededMessage": "您的套餐流量已用尽"
+  }
+}
+```
+
+`TrafficControl` 整体可省略，三个字段都有上述默认值。
+
 ## 鸣谢
 [![JetBrains logo.](https://resources.jetbrains.com/storage/products/company/brand/logos/jetbrains.svg)](https://jb.gg/OpenSource)  
 使用 JetBrains IDE 开发。

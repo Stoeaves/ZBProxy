@@ -77,6 +77,41 @@ UUID_SYSTEM_TOKEN="your-token" ./zbproxy
 
 If you use the config file, keep it readable only by the service account and never commit it. Rotate the token on the API side if it has ever been committed or shipped. When neither source is configured, logins are rejected and the log reports a missing token.
 
+### Plan traffic and bandwidth limits
+
+The subscription API (`POST /api/v1/internal/uuid-system`) returns the active plan's limits in `data.limits`; the plan is resolved by the API from the player's UUID instead of being fixed in the proxy config (`NameAccess.PlanId` is deprecated and no longer sent):
+
+```json
+{
+  "bandwidthMbps": 10,
+  "trafficLimitBytes": 8053063680,
+  "trafficUsedBytes": 1073741824,
+  "cycleResetAt": 1767225600000
+}
+```
+
+- `0` means unlimited; traffic cycles are 30 days and computed by the API, which also returns the current cycle usage and reset time.
+- Traffic is counted as **upload + download combined**, shared by all connections of the same UUID on one ZBProxy process.
+- Bandwidth is enforced with a per-account shared token bucket; `bandwidthMbps` applies to upload and download together.
+- When the quota runs out, the active connection is kept but throttled to `TrafficControl.OverQuotaBytesPerSec` (default `8192`, i.e. 64 kbps); the next login is refused during login with a "traffic exhausted" message.
+- Usage is reported to `POST /api/v1/internal/plan-usage` every `TrafficControl.ReportIntervalSeconds` (default `60` seconds) and on disconnect, with body `{"uuid":"...","planId":"...","deltaBytes":123}`; failed reports are retried on the next tick.
+
+```json
+"Minecraft": {
+  "NameAccess": {
+    "Mode": "search",
+    "SearchParam": "planId"
+  },
+  "TrafficControl": {
+    "OverQuotaBytesPerSec": 8192,
+    "ReportIntervalSeconds": 60,
+    "QuotaExceededMessage": "您的套餐流量已用尽"
+  }
+}
+```
+
+The whole `TrafficControl` block is optional; all three fields default as shown.
+
 ## Are there any other ways to improve my games?
 Generally speaking, Linux-based operating environments have more room for optimization.  
 ZBProxy supports **Zero Copy** technology on Linux, which can *reduce memory usage **by one time**, save **a lot of** CPU processing, and reduce **network latency***. When users set `Flow` to `auto` or `linux-zerocopy` on their `Service` configuration, this technology will be automatically adopted in due course.  

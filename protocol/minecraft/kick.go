@@ -174,6 +174,42 @@ func generateBanKickMessage(s *config.Outbound, name string) mcprotocol.Message 
 	}
 }
 
+// generateTrafficExhaustedMessage builds the kick message shown when the
+// account has no remaining traffic in the current cycle (either at login or
+// when the connection is throttled and the player reconnects).
+func generateTrafficExhaustedMessage(s *config.Outbound, name, reason string) mcprotocol.Message {
+	return mcprotocol.Message{
+		Color: mcprotocol.White,
+		Extra: []mcprotocol.Message{
+			{Bold: true, Color: mcprotocol.Red, Text: "温馨"},
+			{Bold: true, Text: "提示"},
+			{Text: " - "},
+			{Bold: true, Color: mcprotocol.Gold, Text: "连接失败\n"},
+
+			{Text: "您的连接已被拒绝\n"},
+			{Text: "原因: "},
+			{Color: mcprotocol.LightPurple, Text: reason + "\n"},
+			{Color: mcprotocol.Gold, Text: "请前往官网升级套餐后重试\n\n"},
+
+			{
+				Color: mcprotocol.Gray,
+				Text: fmt.Sprintf("时间戳: %d | 玩家名: %s\n",
+					time.Now().UnixMilli(), name),
+			},
+			{Text: "爱发电: "},
+			{
+				Color: mcprotocol.Aqua, UnderLined: true,
+				Text: "https://ifdian.net/a/stoeaves\n",
+			},
+			{Text: "官网: "},
+			{
+				Color: mcprotocol.Gray, UnderLined: true,
+				Text: "https://stiper.im",
+			},
+		},
+	}
+}
+
 func generateUnknownErrorMessage(s *config.Outbound, name string, errorType string) mcprotocol.Message {
 	return mcprotocol.Message{
 		Color: mcprotocol.White,

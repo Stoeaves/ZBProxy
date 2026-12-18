@@ -46,6 +46,48 @@ var httpClient = &http.Client{Timeout: 15 * time.Second}
 // uuidSystemAPIURL is the subscription API queried in "search" name access mode.
 const uuidSystemAPIURL = "https://stiper.im/api/v1/internal/uuid-system"
 
+// resolveAPIToken returns the bearer token for the UUID system API.
+// The UUID_SYSTEM_TOKEN environment variable takes precedence over
+// NameAccess.APIToken, so the secret does not have to be stored in the config.
+func resolveAPIToken(apiToken string) string {
+	if token := os.Getenv("UUID_SYSTEM_TOKEN"); token != "" {
+		return token
+	}
+	return apiToken
+}
+
+// uuidSystemRequest is the body of POST /internal/uuid-system. planId is
+// intentionally omitted: the API resolves the account's currently active plan
+// from its bound UUID and returns it as data.planId, so the plan is no longer
+// fixed by the proxy configuration.
+type uuidSystemRequest struct {
+	Name string `json:"name"`
+	UUID string `json:"uuid"`
+}
+
+// subscriptionResult is the outcome of queryPlayerSubscription.
+type subscriptionResult struct {
+	allowed         bool
+	needBindQQ      bool
+	bindingConflict bool
+	apiErr          string // API error type for operator diagnostics
+	planID          string // the plan resolved by the API
+	limits          *trafficLimits
+}
+
+// sendLoginDisconnect sends a clientbound Login Disconnect packet (0x00) with
+// the given JSON chat message; the caller is responsible for closing the
+// connection afterwards.
+func sendLoginDisconnect(conn net.Conn, chatJSON []byte) error {
+	b := buf.New()
+	b.Reset(mcprotocol.MaxVarIntLen)
+	b.WriteByte(0)
+	mcprotocol.VarInt(len(chatJSON)).WriteToBuffer(b)
+	err := mcprotocol.Conn{Writer: common.UnwrapWriter(conn)}.WriteVectorizedPacket(b, chatJSON)
+	b.Release()
+	return err
+}
+
 // bufferedServerConn wraps a net.Conn with a bytes.Buffer so that
 // already-read data can be replayed before reading from the real connection.
 type bufferedServerConn struct {
@@ -400,6 +442,11 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 		}
 
 	case mcprotocol.IntentLogin:
+		var (
+			resolvedPlanID string
+			planLimits     *trafficLimits
+			accountUUID    string
+		)
 		buffer := buf.New()
 		buffer.Reset(mcprotocol.MaxVarIntLen)
 		if o.config.Minecraft.NameAccess.Mode == "search" {
@@ -418,10 +465,29 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 						return common.Cause("fetch UUID from Mojang: ", mojangErr)
 					}
 				}
-				allowed, needBindQQ, bindingConflict, apiErr, err := queryPlayerSubscription(o.logger, name, uuidStr, o.config.Minecraft.NameAccess.PlanId, o.config.Minecraft.NameAccess.APIToken)
-				if err != nil || apiErr != "" {
+				accountUUID = uuidStr
+				subscription, err := queryPlayerSubscription(o.logger, name, uuidStr, o.config.Minecraft.NameAccess.APIToken)
+				if err != nil || subscription == nil || subscription.apiErr != "" {
 					o.access.RUnlock()
-					msg, marshalErr := generateUnknownErrorMessage(o.config, metadata.Minecraft.PlayerName, apiErr).MarshalJSON()
+					errorType := ""
+					if subscription != nil {
+						errorType = subscription.apiErr
+					}
+					if errorType == "" && err != nil {
+						// Keep the on-screen error type non-empty: when the API is
+						// unreachable or returns a non-JSON body (for example the SPA
+						// index.html fallback for a missing route), the player only
+						// sees "unknown error" and a screenshot tells us nothing.
+						switch {
+						case strings.Contains(err.Error(), "token is not configured"):
+							errorType = "API_TOKEN_MISSING"
+						case strings.Contains(err.Error(), "unmarshal json"):
+							errorType = "API_INVALID_RESPONSE"
+						default:
+							errorType = "API_UNAVAILABLE"
+						}
+					}
+					msg, marshalErr := generateUnknownErrorMessage(o.config, metadata.Minecraft.PlayerName, errorType).MarshalJSON()
 					if marshalErr != nil {
 						buffer.Release()
 						return common.Cause("generate unknown error message: ", marshalErr)
@@ -434,17 +500,17 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 						return common.Cause("send unknown error kick packet: ", writeErr)
 					}
 					o.logger.Warn().Str("id", metadata.ConnectionID).Str("outbound", o.config.Name).
-						Str("player", metadata.Minecraft.PlayerName).Str("api_error", apiErr).Err(err).
+						Str("player", metadata.Minecraft.PlayerName).Str("api_error", errorType).Err(err).
 						Msg("Kicked by subscription API error")
 					conn.Conn.(*net.TCPConn).SetLinger(10)
 					return nil
 				}
-				if !allowed {
+				if !subscription.allowed {
 					var msg []byte
 					switch {
-					case bindingConflict:
+					case subscription.bindingConflict:
 						msg, err = generateBindingConflictMessage(o.config, metadata.Minecraft.PlayerName).MarshalJSON()
-					case needBindQQ:
+					case subscription.needBindQQ:
 						msg, err = generatePlayerNotBoundQQ(o.config, metadata.Minecraft.PlayerName).MarshalJSON()
 					default:
 						msg, err = generateKickMessage(o.config, metadata.Minecraft.PlayerName).MarshalJSON()
@@ -469,6 +535,8 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 					buffer.Release()
 					return nil
 				}
+				resolvedPlanID = subscription.planID
+				planLimits = subscription.limits
 			}
 		} else if o.config.Minecraft.NameAccess.Mode != access.DefaultMode {
 			name := metadata.Minecraft.PlayerName
@@ -516,6 +584,33 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 			}
 			o.logger.Warn().Str("id", metadata.ConnectionID).Str("outbound", o.config.Name).
 				Str("player", metadata.Minecraft.PlayerName).Msg("Kicked by player number limiter")
+			o.access.RUnlock()
+			conn.Conn.(*net.TCPConn).SetLinger(10)
+			buffer.Release()
+			return nil
+		}
+
+		// Traffic quota of the current cycle is already exhausted: refuse the
+		// login and tell the player to upgrade instead of letting them join.
+		// (Reached again with the same message on the next login attempt.)
+		trafficConfig := resolveTrafficConfig(o.config)
+		if planLimits != nil && planLimits.TrafficLimitBytes > 0 &&
+			planLimits.TrafficUsedBytes >= planLimits.TrafficLimitBytes {
+			msg, marshalErr := generateTrafficExhaustedMessage(o.config, metadata.Minecraft.PlayerName, trafficConfig.quotaExceededMessage).MarshalJSON()
+			if marshalErr != nil {
+				o.access.RUnlock()
+				buffer.Release()
+				return common.Cause("generate traffic exhausted message: ", marshalErr)
+			}
+			if writeErr := sendLoginDisconnect(conn, msg); writeErr != nil {
+				o.access.RUnlock()
+				buffer.Release()
+				return common.Cause("send traffic exhausted packet: ", writeErr)
+			}
+			o.logger.Warn().Str("id", metadata.ConnectionID).Str("outbound", o.config.Name).
+				Str("player", metadata.Minecraft.PlayerName).Str("planId", resolvedPlanID).
+				Int64("usedBytes", planLimits.TrafficUsedBytes).Int64("limitBytes", planLimits.TrafficLimitBytes).
+				Msg("Kicked by traffic quota")
 			o.access.RUnlock()
 			conn.Conn.(*net.TCPConn).SetLinger(10)
 			buffer.Release()
@@ -590,6 +685,59 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 			Conn: serverConn,
 			buf:  bytes.NewBuffer(append(firstPacketRaw.lengthBytes, firstPacketRaw.content...)),
 		}
+
+		// Apply the plan's traffic quota and bandwidth limit when the API
+		// returned limits. The account state is shared by all concurrent
+		// connections of the same UUID on this process.
+		if planLimits != nil && accountUUID != "" &&
+			(planLimits.BandwidthMbps > 0 || planLimits.TrafficLimitBytes > 0) {
+			account := acquireTrafficAccount(accountUUID, resolvedPlanID, planLimits,
+				trafficConfig, o.logger, metadata.Minecraft.PlayerName, o.config.Name)
+			if account.exhausted() {
+				releaseTrafficAccount(account)
+				msg, marshalErr := generateTrafficExhaustedMessage(o.config, metadata.Minecraft.PlayerName, trafficConfig.quotaExceededMessage).MarshalJSON()
+				if marshalErr != nil {
+					serverConn.Close()
+					return common.Cause("generate traffic exhausted message: ", marshalErr)
+				}
+				if writeErr := sendLoginDisconnect(conn, msg); writeErr != nil {
+					serverConn.Close()
+					return common.Cause("send traffic exhausted packet: ", writeErr)
+				}
+				o.logger.Warn().Str("id", metadata.ConnectionID).Str("outbound", o.config.Name).
+					Str("player", metadata.Minecraft.PlayerName).Str("planId", resolvedPlanID).
+					Msg("Kicked by local traffic quota state")
+				serverConn.Close()
+				conn.Conn.(*net.TCPConn).SetLinger(10)
+				return nil
+			}
+
+			// Usage can only be reported when the traffic limit is finite and
+			// the API token is available; bandwidth limiting still works without it.
+			var session *trafficSession
+			if planLimits.TrafficLimitBytes > 0 && trafficConfig.token != "" {
+				session = newTrafficSession(account, trafficConfig, accountUUID, resolvedPlanID,
+					metadata.Minecraft.PlayerName, o.config.Name, o.logger)
+				session.start()
+			}
+
+			// Login bytes are fully consumed from the sniff cache at this point,
+			// so drop the CachedConn wrapper (leaving its buffer cache intact would
+			// bypass counting/limiting) and relay on the raw client connection.
+			clientRaw := conn.Conn
+			conn.Release()
+			clientTrafficConn := &trafficConn{Conn: clientRaw, account: account, session: session}
+			serverTrafficConn := &trafficConn{Conn: serverConn, account: account, session: session}
+			o.onlineCount.Add(1)
+			err = bufio.CopyConn(serverTrafficConn, clientTrafficConn)
+			if session != nil {
+				session.close()
+			}
+			releaseTrafficAccount(account)
+			o.onlineCount.Add(-1)
+			return err
+		}
+
 		o.onlineCount.Add(1)
 		err = bufio.CopyConn(serverConn, conn)
 		o.onlineCount.Add(-1)
@@ -622,12 +770,13 @@ type uuidSystemAPIResponse struct {
 
 // uuidSystemData is the success payload of the UUID system API.
 type uuidSystemData struct {
-	Name        string `json:"name"`
-	UUID        string `json:"uuid"`
-	PlanID      string `json:"planId"`
-	ExpiredTime string `json:"expiredTime"` // Unix timestamp in milliseconds (string)
-	IsTrial     bool   `json:"isTrial"`
-	NeedsSync   bool   `json:"needsSync"` // true when the plan is still matched by legacy player name only
+	Name        string         `json:"name"`
+	UUID        string         `json:"uuid"`
+	PlanID      string         `json:"planId"`
+	ExpiredTime string         `json:"expiredTime"` // Unix timestamp in milliseconds (string)
+	IsTrial     bool           `json:"isTrial"`
+	NeedsSync   bool           `json:"needsSync"` // true when the plan is still matched by legacy player name only
+	Limits      *trafficLimits `json:"limits,omitempty"`
 }
 
 // jsonCode decodes an API code that may be either a JSON number or a JSON string.
@@ -803,56 +952,56 @@ func isBanMessage(msg *mcprotocol.Message) bool {
 }
 
 // queryPlayerSubscription queries the UUID system API to check a player's
-// subscription status. Returns:
+// subscription status and fetch the resolved plan's traffic/bandwidth limits.
+// Returns:
 //   - allowed: true if the player is allowed to connect
 //   - needBindQQ: the account that owns the plan has not bound QQ (use generatePlayerNotBoundQQ)
 //   - bindingConflict: the UUID or legacy name resolves to more than one site account
 //     (use generateBindingConflictMessage)
 //   - apiErr: API error type for operator diagnostics; empty means "no plan / not bound"
+//   - planID: the plan resolved by the API, used for plan-usage reports
+//   - limits: the resolved plan's quota/bandwidth; nil when the API does not return it
 //
-// The API resolves the plan by UUID first and only falls back to the legacy
-// player name for plans that have not been synced on the website yet
-// (data.needsSync=true); such players are still allowed in.
+// The request only carries the player name and UUID. The API resolves the
+// account's currently active plan by UUID (planId is no longer fixed by the
+// proxy config) and returns it as data.planId; older plans still matched by
+// legacy player name are allowed in with data.needsSync=true.
 //
 // The bearer token is read from the UUID_SYSTEM_TOKEN environment variable first,
 // then from NameAccess.APIToken in the config, so the secret does not have to be
 // hard-coded in the source file.
-func queryPlayerSubscription(logger *log.Logger, name, uuid, planId, apiToken string) (allowed bool, needBindQQ bool, bindingConflict bool, apiErr string, err error) {
-	token := os.Getenv("UUID_SYSTEM_TOKEN")
+func queryPlayerSubscription(logger *log.Logger, name, uuid, apiToken string) (*subscriptionResult, error) {
+	token := resolveAPIToken(apiToken)
 	if token == "" {
-		token = apiToken
-	}
-	if token == "" {
-		return false, false, false, "", errors.New("UUID system API token is not configured: set NameAccess.APIToken in the config or UUID_SYSTEM_TOKEN in the environment")
+		return nil, errors.New("UUID system API token is not configured: set NameAccess.APIToken in the config or UUID_SYSTEM_TOKEN in the environment")
 	}
 
-	payload, err := json.Marshal(map[string]string{
-		"name":   name,
-		"uuid":   uuid,
-		"planId": planId,
+	payload, err := json.Marshal(uuidSystemRequest{
+		Name: name,
+		UUID: uuid,
 	})
 	if err != nil {
-		return false, false, false, "", fmt.Errorf("marshal request body: %w", err)
+		return nil, fmt.Errorf("marshal request body: %w", err)
 	}
 
-	logger.Info().Str("name", name).Str("uuid", uuid).Str("planId", planId).Msg("Querying UUID system API")
+	logger.Info().Str("name", name).Str("uuid", uuid).Msg("Querying UUID system API")
 
 	req, err := http.NewRequest(http.MethodPost, uuidSystemAPIURL, bytes.NewReader(payload))
 	if err != nil {
-		return false, false, false, "", fmt.Errorf("create request: %w", err)
+		return nil, fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return false, false, false, "", fmt.Errorf("http post: %w", err)
+		return nil, fmt.Errorf("http post: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return false, false, false, "", fmt.Errorf("read body: %w", err)
+		return nil, fmt.Errorf("read body: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -861,19 +1010,20 @@ func queryPlayerSubscription(logger *log.Logger, name, uuid, planId, apiToken st
 
 	var apiResp uuidSystemAPIResponse
 	if err = json.Unmarshal(body, &apiResp); err != nil {
-		return false, false, false, "", fmt.Errorf("unmarshal json (HTTP %s): %w: %s", resp.Status, err, string(body))
+		return nil, fmt.Errorf("unmarshal json (HTTP %s): %w: %s", resp.Status, err, string(body))
 	}
 
 	logger.Info().Str("status", resp.Status).Str("body", string(body)).Msg("UUID system API response")
 
+	result := &subscriptionResult{}
 	switch int(apiResp.Code) {
 	case 200:
 		if apiResp.Data == nil {
-			return false, false, false, "", fmt.Errorf("missing data in API response")
+			return nil, fmt.Errorf("missing data in API response")
 		}
 		expiredMs, parseErr := strconv.ParseInt(apiResp.Data.ExpiredTime, 10, 64)
 		if parseErr != nil {
-			return false, false, false, "", fmt.Errorf("parse expiredTime: %w", parseErr)
+			return nil, fmt.Errorf("parse expiredTime: %w", parseErr)
 		}
 		nowUnix := time.Now().Unix()
 		expiredUnix := expiredMs / 1000
@@ -885,33 +1035,39 @@ func queryPlayerSubscription(logger *log.Logger, name, uuid, planId, apiToken st
 			logger.Warn().Str("player", name).Msg("Subscription still bound by legacy player name; the player should sync the account on the website")
 		}
 		if nowUnix >= expiredUnix {
-			return false, false, false, "", nil // expired → kick with generateKickMessage
+			return result, nil // expired → kick with generateKickMessage
 		}
-		return true, false, false, "", nil // valid → allow
+		result.allowed = true
+		result.planID = apiResp.Data.PlanID
+		result.limits = apiResp.Data.Limits
+		return result, nil
 
 	case 403:
 		// The account that owns the plan has not bound QQ → kick with generatePlayerNotBoundQQ.
-		return false, true, false, "", nil
+		result.needBindQQ = true
+		return result, nil
 
 	case 409:
 		// AMBIGUOUS_BINDING / ACCOUNT_OWNER_MISMATCH (HTTP 409) → kick with
 		// generateBindingConflictMessage. Return an empty apiErr so the caller
 		// reaches the "not allowed" branch instead of the generic error kick.
-		return false, false, true, "", nil
+		result.bindingConflict = true
+		return result, nil
 
 	case 404:
 		// NOT_BIND_UUID → generic "no permission / expired" kick.
-		// INVALID_PLAN_ID means the configured plan does not exist, which is an
-		// operator mistake and should surface as an API error instead.
+		// INVALID_PLAN_ID is kept for older API versions; the proxy no longer
+		// sends planId and the API resolves the plan by UUID.
 		if apiResp.Error == "INVALID_PLAN_ID" {
-			return false, false, false, apiResp.Error, nil
+			result.apiErr = apiResp.Error
 		}
-		return false, false, false, "", nil
+		return result, nil
 
 	default:
 		if apiResp.Error != "" {
-			return false, false, false, apiResp.Error, fmt.Errorf("API returned code %d: %s", int(apiResp.Code), apiResp.Error)
+			result.apiErr = apiResp.Error
+			return result, fmt.Errorf("API returned code %d: %s", int(apiResp.Code), apiResp.Error)
 		}
-		return false, false, false, "", fmt.Errorf("API returned unexpected code %d (HTTP %s)", int(apiResp.Code), resp.Status)
+		return nil, fmt.Errorf("API returned unexpected code %d (HTTP %s)", int(apiResp.Code), resp.Status)
 	}
 }

@@ -56,13 +56,15 @@ func resolveAPIToken(apiToken string) string {
 	return apiToken
 }
 
-// uuidSystemRequest is the body of POST /internal/uuid-system. planId is
-// intentionally omitted: the API resolves the account's currently active plan
-// from its bound UUID and returns it as data.planId, so the plan is no longer
-// fixed by the proxy configuration.
+// uuidSystemRequest is the body of POST /internal/uuid-system. PlanID is
+// optional: when NameAccess.PlanId is configured, the API restricts the
+// lookup to that plan (used when each plan maps to its own backend server);
+// when it is empty, the API resolves the account's currently active plan from
+// its bound UUID and returns it as data.planId.
 type uuidSystemRequest struct {
-	Name string `json:"name"`
-	UUID string `json:"uuid"`
+	Name   string `json:"name"`
+	UUID   string `json:"uuid"`
+	PlanID string `json:"planId,omitempty"`
 }
 
 // subscriptionResult is the outcome of queryPlayerSubscription.
@@ -466,7 +468,7 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 					}
 				}
 				accountUUID = uuidStr
-				subscription, err := queryPlayerSubscription(o.logger, name, uuidStr, o.config.Minecraft.NameAccess.APIToken)
+				subscription, err := queryPlayerSubscription(o.logger, name, uuidStr, o.config.Minecraft.NameAccess.PlanId, o.config.Minecraft.NameAccess.APIToken)
 				if err != nil || subscription == nil || subscription.apiErr != "" {
 					o.access.RUnlock()
 					errorType := ""
@@ -962,29 +964,32 @@ func isBanMessage(msg *mcprotocol.Message) bool {
 //   - planID: the plan resolved by the API, used for plan-usage reports
 //   - limits: the resolved plan's quota/bandwidth; nil when the API does not return it
 //
-// The request only carries the player name and UUID. The API resolves the
-// account's currently active plan by UUID (planId is no longer fixed by the
-// proxy config) and returns it as data.planId; older plans still matched by
-// legacy player name are allowed in with data.needsSync=true.
+// The request carries the player name and UUID, plus the configured
+// NameAccess.PlanId when it is set: the API then only matches that plan
+// (allowing one outbound per plan-specific backend). When PlanId is empty the
+// API resolves the account's currently active plan by UUID and returns it as
+// data.planId; older plans still matched by legacy player name are allowed in
+// with data.needsSync=true.
 //
 // The bearer token is read from the UUID_SYSTEM_TOKEN environment variable first,
 // then from NameAccess.APIToken in the config, so the secret does not have to be
 // hard-coded in the source file.
-func queryPlayerSubscription(logger *log.Logger, name, uuid, apiToken string) (*subscriptionResult, error) {
+func queryPlayerSubscription(logger *log.Logger, name, uuid, planID, apiToken string) (*subscriptionResult, error) {
 	token := resolveAPIToken(apiToken)
 	if token == "" {
 		return nil, errors.New("UUID system API token is not configured: set NameAccess.APIToken in the config or UUID_SYSTEM_TOKEN in the environment")
 	}
 
 	payload, err := json.Marshal(uuidSystemRequest{
-		Name: name,
-		UUID: uuid,
+		Name:   name,
+		UUID:   uuid,
+		PlanID: planID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal request body: %w", err)
 	}
 
-	logger.Info().Str("name", name).Str("uuid", uuid).Msg("Querying UUID system API")
+	logger.Info().Str("name", name).Str("uuid", uuid).Str("planId", planID).Msg("Querying UUID system API")
 
 	req, err := http.NewRequest(http.MethodPost, uuidSystemAPIURL, bytes.NewReader(payload))
 	if err != nil {
@@ -1055,9 +1060,9 @@ func queryPlayerSubscription(logger *log.Logger, name, uuid, apiToken string) (*
 		return result, nil
 
 	case 404:
-		// NOT_BIND_UUID → generic "no permission / expired" kick.
-		// INVALID_PLAN_ID is kept for older API versions; the proxy no longer
-		// sends planId and the API resolves the plan by UUID.
+		// NOT_BIND_UUID → generic "no permission / expired" kick (also covers
+		// a player whose plan does not match the configured NameAccess.PlanId).
+		// INVALID_PLAN_ID means the configured plan id does not exist.
 		if apiResp.Error == "INVALID_PLAN_ID" {
 			result.apiErr = apiResp.Error
 		}

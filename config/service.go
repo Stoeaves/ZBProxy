@@ -21,7 +21,7 @@ type access struct {
 	ListTags    []string `json:",omitempty"`
 	LowerCase   bool     `json:",omitempty"`
 	SearchParam string   `json:",omitempty"` // for search mode, e.g. "planId"
-	PlanId      string   `json:",omitempty"` // deprecated: the API now resolves the active plan from the bound UUID, so this value is no longer sent
+	PlanId      string   `json:",omitempty"` // optional: restrict uuid-system to this plan id; empty lets the API resolve the active plan by UUID
 	APIToken    string   `json:",omitempty"` // bearer token for the external API in search mode; env UUID_SYSTEM_TOKEN takes precedence
 }
 

@@ -79,7 +79,7 @@ If you use the config file, keep it readable only by the service account and nev
 
 ### Plan traffic and bandwidth limits
 
-The subscription API (`POST /api/v1/internal/uuid-system`) returns the active plan's limits in `data.limits`; the plan is resolved by the API from the player's UUID instead of being fixed in the proxy config (`NameAccess.PlanId` is deprecated and no longer sent):
+The subscription API (`POST /api/v1/internal/uuid-system`) returns the active plan's limits in `data.limits`. `NameAccess.PlanId` is optional: when set, it is sent with the request and only players of that plan are allowed in (useful when each plan has its own backend server); when empty, the API resolves the player's active plan from the bound UUID:
 
 ```json
 {
@@ -100,7 +100,8 @@ The subscription API (`POST /api/v1/internal/uuid-system`) returns the active pl
 "Minecraft": {
   "NameAccess": {
     "Mode": "search",
-    "SearchParam": "planId"
+    "SearchParam": "planId",
+    "PlanId": "YOUR_PLAN_ID"
   },
   "TrafficControl": {
     "OverQuotaBytesPerSec": 8192,
@@ -110,7 +111,7 @@ The subscription API (`POST /api/v1/internal/uuid-system`) returns the active pl
 }
 ```
 
-The whole `TrafficControl` block is optional; all three fields default as shown.
+The whole `TrafficControl` block is optional; all three fields default as shown. `NameAccess.PlanId` is optional: when set, this outbound only admits players of that plan (keep `SearchParam` as `"planId"` to enable the subscription check); when empty, the plan is resolved dynamically by UUID, which suits one outbound serving all plans.
 
 ## Are there any other ways to improve my games?
 Generally speaking, Linux-based operating environments have more room for optimization.  

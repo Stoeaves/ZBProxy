@@ -70,7 +70,7 @@ UUID_SYSTEM_TOKEN="你的令牌" ./zbproxy
 
 ### 套餐流量与带宽限制
 
-订阅接口（`POST /api/v1/internal/uuid-system`）会在 `data.limits` 里返回当前生效套餐的限制，套餐不再由代理配置固定，而是由 API 按 UUID 解析（`NameAccess.PlanId` 已废弃，不再发送）：
+订阅接口（`POST /api/v1/internal/uuid-system`）会在 `data.limits` 里返回当前生效套餐的限制。`NameAccess.PlanId` 可选：填写后请求会带上该 `planId`，只允许该套餐的玩家进入（适合每个套餐对应不同后端服务器的部署）；留空则由 API 按玩家 UUID 动态解析当前生效套餐：
 
 ```json
 {
@@ -91,7 +91,8 @@ UUID_SYSTEM_TOKEN="你的令牌" ./zbproxy
 "Minecraft": {
   "NameAccess": {
     "Mode": "search",
-    "SearchParam": "planId"
+    "SearchParam": "planId",
+    "PlanId": "你的套餐ID"
   },
   "TrafficControl": {
     "OverQuotaBytesPerSec": 8192,
@@ -101,7 +102,7 @@ UUID_SYSTEM_TOKEN="你的令牌" ./zbproxy
 }
 ```
 
-`TrafficControl` 整体可省略，三个字段都有上述默认值。
+`TrafficControl` 整体可省略，三个字段都有上述默认值。`NameAccess.PlanId` 可选：填写后此出站只放行该套餐（`SearchParam` 仍需保持 `"planId"` 以启用订阅校验）；留空则按玩家 UUID 动态解析，适用于一条线路服务所有套餐的场景。
 
 ## 鸣谢
 [![JetBrains logo.](https://resources.jetbrains.com/storage/products/company/brand/logos/jetbrains.svg)](https://jb.gg/OpenSource)  

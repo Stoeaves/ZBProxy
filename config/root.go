@@ -177,6 +177,11 @@ func LoadConfigFromFile(ctx context.Context, filePath string, watch bool, logger
 								Max:    20,
 								Online: -1,
 							},
+							TrafficControl: &trafficControl{
+								OverQuotaBytesPerSec:  8192,
+								ReportIntervalSeconds: 60,
+								QuotaExceededMessage:  "您的套餐流量已用尽",
+							},
 							MotdFavicon:     "{DEFAULT_MOTD}",
 							MotdDescription: "§d{NAME}§e, provided by §a§o{INFO}§r\n§c§lProxy for §6§n{HOST}:{PORT}§r",
 						},

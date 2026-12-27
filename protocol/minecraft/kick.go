@@ -109,7 +109,34 @@ func generateBindingConflictMessage(s *config.Outbound, name string) mcprotocol.
 	}
 }
 
-func generatePlayerNotBoundQQ(s *config.Outbound, name string) mcprotocol.Message {
+// Default binding prompts used when the UUID system API does not send a
+// message (for example an older API version that only returns the error code).
+const (
+	defaultNotBoundQQMessage          = "未绑定QQ，请先前往个人中心绑定QQ"
+	defaultNotBoundEmailAfdianMessage = "未绑定邮箱或爱发电，请先前往个人中心绑定"
+)
+
+// generatePlayerNotBoundQQ builds the kick message shown when the account that
+// owns the plan has not bound QQ. reason is the message returned by the UUID
+// system API; the built-in default is used when it is empty.
+func generatePlayerNotBoundQQ(s *config.Outbound, name, reason string) mcprotocol.Message {
+	return generateBindingRequiredMessage(s, name, reason, defaultNotBoundQQMessage)
+}
+
+// generatePlayerNotBoundEmailAfdian builds the kick message shown when the
+// account has not bound an email address or Afdian account. reason is the
+// message returned by the UUID system API; the built-in default is used when
+// it is empty.
+func generatePlayerNotBoundEmailAfdian(s *config.Outbound, name, reason string) mcprotocol.Message {
+	return generateBindingRequiredMessage(s, name, reason, defaultNotBoundEmailAfdianMessage)
+}
+
+// generateBindingRequiredMessage renders the shared "binding required" login
+// kick layout; the reason line comes from the API when present.
+func generateBindingRequiredMessage(s *config.Outbound, name, reason, defaultReason string) mcprotocol.Message {
+	if reason == "" {
+		reason = defaultReason
+	}
 	return mcprotocol.Message{
 		Color: mcprotocol.White,
 		Extra: []mcprotocol.Message{
@@ -119,8 +146,7 @@ func generatePlayerNotBoundQQ(s *config.Outbound, name string) mcprotocol.Messag
 			{Bold: true, Color: mcprotocol.Gold, Text: "Stiper"},
 			{Text: "\n"},
 
-			{Text: "您还未绑定QQ号\n"},
-			{Color: mcprotocol.LightPurple, Text: "请前往官网绑定QQ\n\n"},
+			{Text: reason + "\n\n"},
 
 			{
 				Color: mcprotocol.Gray,

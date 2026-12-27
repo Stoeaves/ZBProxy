@@ -69,12 +69,14 @@ type uuidSystemRequest struct {
 
 // subscriptionResult is the outcome of queryPlayerSubscription.
 type subscriptionResult struct {
-	allowed         bool
-	needBindQQ      bool
-	bindingConflict bool
-	apiErr          string // API error type for operator diagnostics
-	planID          string // the plan resolved by the API
-	limits          *trafficLimits
+	allowed             bool
+	needBindQQ          bool
+	needBindEmailAfdian bool   // true when the API reports NOT_BIND_EMAIL_AFDIAN
+	bindingMessage      string // optional human-readable reason from the API for binding prompts
+	bindingConflict     bool
+	apiErr              string // API error type for operator diagnostics
+	planID              string // the plan resolved by the API
+	limits              *trafficLimits
 }
 
 // sendLoginDisconnect sends a clientbound Login Disconnect packet (0x00) with
@@ -513,7 +515,9 @@ func (o *Outbound) InjectConnection(ctx context.Context, conn *bufio.CachedConn,
 					case subscription.bindingConflict:
 						msg, err = generateBindingConflictMessage(o.config, metadata.Minecraft.PlayerName).MarshalJSON()
 					case subscription.needBindQQ:
-						msg, err = generatePlayerNotBoundQQ(o.config, metadata.Minecraft.PlayerName).MarshalJSON()
+						msg, err = generatePlayerNotBoundQQ(o.config, metadata.Minecraft.PlayerName, subscription.bindingMessage).MarshalJSON()
+					case subscription.needBindEmailAfdian:
+						msg, err = generatePlayerNotBoundEmailAfdian(o.config, metadata.Minecraft.PlayerName, subscription.bindingMessage).MarshalJSON()
 					default:
 						msg, err = generateKickMessage(o.config, metadata.Minecraft.PlayerName).MarshalJSON()
 					}
@@ -765,9 +769,10 @@ func (o *Outbound) DialContext(context.Context, string, string) (net.Conn, error
 // The API returns numeric codes for normal outcomes (200, 403) and string codes
 // for errors ("404", "409", ...), so Code is decoded by jsonCode to accept both.
 type uuidSystemAPIResponse struct {
-	Code  jsonCode        `json:"code"`
-	Error string          `json:"error,omitempty"` // error type when code is not 200
-	Data  *uuidSystemData `json:"data,omitempty"`
+	Code    jsonCode        `json:"code"`
+	Error   string          `json:"error,omitempty"`   // error type when code is not 200
+	Message string          `json:"message,omitempty"` // human-readable reason, e.g. for 403 binding errors
+	Data    *uuidSystemData `json:"data,omitempty"`
 }
 
 // uuidSystemData is the success payload of the UUID system API.
@@ -953,11 +958,34 @@ func isBanMessage(msg *mcprotocol.Message) bool {
 		strings.Contains(lower, "your account")
 }
 
+// applyForbiddenSubscription classifies a code-403 response (HTTP 200) from
+// the UUID system API into the binding prompt shown to the player:
+//   - NOT_BIND_QQ           → needBindQQ
+//   - NOT_BIND_EMAIL_AFDIAN → needBindEmailAfdian
+//   - empty or unknown error → needBindQQ (backward compatible)
+//
+// The API message is kept as-is; the kick message generators fall back to the
+// built-in defaults when it is empty.
+func applyForbiddenSubscription(result *subscriptionResult, apiResp *uuidSystemAPIResponse) {
+	result.bindingMessage = apiResp.Message
+	switch apiResp.Error {
+	case "NOT_BIND_EMAIL_AFDIAN":
+		result.needBindEmailAfdian = true
+	case "NOT_BIND_QQ", "":
+		result.needBindQQ = true
+	default:
+		result.needBindQQ = true
+	}
+}
+
 // queryPlayerSubscription queries the UUID system API to check a player's
 // subscription status and fetch the resolved plan's traffic/bandwidth limits.
 // Returns:
 //   - allowed: true if the player is allowed to connect
 //   - needBindQQ: the account that owns the plan has not bound QQ (use generatePlayerNotBoundQQ)
+//   - needBindEmailAfdian: the account has not bound an email address or Afdian account
+//     (use generatePlayerNotBoundEmailAfdian)
+//   - bindingMessage: optional human-readable reason from the API for binding prompts
 //   - bindingConflict: the UUID or legacy name resolves to more than one site account
 //     (use generateBindingConflictMessage)
 //   - apiErr: API error type for operator diagnostics; empty means "no plan / not bound"
@@ -1048,8 +1076,15 @@ func queryPlayerSubscription(logger *log.Logger, name, uuid, planID, apiToken st
 		return result, nil
 
 	case 403:
-		// The account that owns the plan has not bound QQ → kick with generatePlayerNotBoundQQ.
-		result.needBindQQ = true
+		// HTTP 200 with code 403: the account that owns the plan is missing a
+		// required binding. error tells which one (NOT_BIND_QQ /
+		// NOT_BIND_EMAIL_AFDIAN); empty or unknown errors keep the old behavior
+		// (QQ prompt) for backward compatibility.
+		if apiResp.Error != "" && apiResp.Error != "NOT_BIND_QQ" && apiResp.Error != "NOT_BIND_EMAIL_AFDIAN" {
+			logger.Warn().Str("player", name).Str("error", apiResp.Error).Str("message", apiResp.Message).
+				Msg("Unknown UUID system API 403 error, using QQ binding prompt")
+		}
+		applyForbiddenSubscription(result, &apiResp)
 		return result, nil
 
 	case 409:
